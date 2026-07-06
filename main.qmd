@@ -1,0 +1,1939 @@
+---
+title: "Phân tích dữ liệu đánh giá khách sạn tại Huế"
+subtitle: "Quy trình thu thập, khám phá, làm sạch và tổng hợp dữ liệu từ TripAdvisor"
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    code-fold: false
+engine: knitr
+---
+
+## Giới thiệu
+
+Báo cáo này trình bày toàn bộ quy trình xử lý dữ liệu đánh giá khách sạn tại Huế, được thu thập từ TripAdvisor. Dữ liệu gốc ở dạng JSON, chứa thông tin về người đánh giá, khách sạn, loại hình chuyến đi, ngôn ngữ, thời gian lưu trú, số điểm đánh giá (star) và nội dung bình luận.
+
+Mục tiêu của quy trình gồm 3 phần chính:
+
+1.  **Khám phá dữ liệu (EDA)** — hiểu cấu trúc, kiểu dữ liệu, giá trị thiếu và các lỗi tiềm ẩn trong dữ liệu gốc.
+2.  **Làm sạch và chuẩn hóa dữ liệu** — xử lý trùng lặp, chuẩn hóa các cột phân loại (ngôn ngữ, loại hình chuyến đi), trích xuất và sửa lỗi định dạng ngày tháng.
+3.  **Tổng hợp và phân tích** — gộp dữ liệu theo khách sạn để tính các chỉ số như số lượng đánh giá, điểm đánh giá trung bình, độ tin cậy và mức độ phổ biến.
+
+## Chuẩn bị môi trường và dữ liệu
+
+### Tải dữ liệu gốc
+
+Dữ liệu thô được tải trực tiếp từ một repository GitHub công khai, ở định dạng JSON, bằng lệnh hệ thống `wget`.
+
+```{r}
+curl::curl_download("https://raw.githubusercontent.com/Evilpasture/r-university-project/refs/heads/main/hotel-hue-reviews.json", 
+              "hotel-hue-reviews.json")
+```
+
+### Cài đặt các package cần thiết
+
+Các package được sử dụng trong toàn bộ quy trình:
+
+-   **jsonlite**: đọc và chuyển đổi dữ liệu JSON thành `data.frame`.
+-   **dplyr**: xử lý, biến đổi dữ liệu dạng bảng (lọc, gộp nhóm, tạo biến mới).
+-   **lubridate**: xử lý và chuẩn hóa dữ liệu kiểu ngày tháng.
+-   **ggplot2**: trực quan hóa dữ liệu (dự phòng cho các bước phân tích/biểu đồ mở rộng).
+-   **stringr**: xử lý chuỗi ký tự (trích xuất, tách, thay thế bằng regex).
+
+```{r}
+install.packages("jsonlite")
+install.packages("dplyr")
+install.packages("lubridate")
+install.packages("ggplot2")
+install.packages("stringr")
+```
+
+## Khám phá dữ liệu (Exploratory Data Analysis)
+
+Trước khi làm sạch, cần khám phá dữ liệu gốc để xác định: số dòng/cột, kiểu dữ liệu của từng biến, mức độ thiếu dữ liệu, số lượng trùng lặp, và các lỗi định dạng cụ thể. Đây là nền tảng để quyết định chiến lược làm sạch ở phần sau.
+
+Các nội dung cần kiểm tra trong bước khám phá:
+
+-   Số dòng, số cột và tên các biến.
+-   Kiểu dữ liệu của từng biến.
+-   Số lượng và tỷ lệ giá trị thiếu theo từng biến.
+-   Số lượng dòng trùng lặp hoặc nghi ngờ trùng lặp.
+-   Các lỗi định dạng hoặc giá trị bất thường được phát hiện.
+-   Nhận xét ban đầu về mức độ sẵn sàng của dữ liệu cho phân tích.
+
+### Nạp dữ liệu và xem cấu trúc tổng quát
+
+Đầu tiên, nạp các thư viện cần dùng và định nghĩa hàm hỗ trợ `peek()` để in nhanh kích thước và vài dòng đầu của một `data.frame` ở bất kỳ giai đoạn nào trong quy trình. Sau đó, dữ liệu JSON được nạp vào và chuyển thành `data.frame` bằng `fromJSON()`.
+
+```{r}
+library(jsonlite)
+library(dplyr)
+library(lubridate)
+library(ggplot2)
+library(stringr)
+
+# Helper function to print data status
+peek <- function(df, step_name) {
+    cat(sprintf("\n--- %s ---\n", step_name))
+    cat(sprintf("Kích thước: %d rows x %d columns\n", nrow(df), ncol(df)))
+    print(head(df, 3))
+}
+
+# --- 1. Load and Transform ---
+# Chuyển json về data.frame
+raw_data <- fromJSON("hotel-hue-reviews.json")
+peek(raw_data, "1a. Initial Data Load")
+```
+
+### Tên biến và kiểu dữ liệu
+
+Kiểm tra tên các cột và kiểu dữ liệu hiện tại của từng biến để biết những cột nào cần ép kiểu lại (ví dụ ngày tháng đang ở dạng chuỗi, điểm đánh giá đang ở dạng ký tự...).
+
+```{r}
+# Tên các biến
+print('Tên các biến')
+names(raw_data)
+# Kiểu dữ liệu trong từng hàng
+str(raw_data)
+```
+
+### Giá trị thiếu (Missing values)
+
+Tính số lượng và tỷ lệ phần trăm giá trị thiếu (`NA`) trên từng cột, nhằm đánh giá mức độ hoàn chỉnh của dữ liệu gốc.
+
+```{r}
+# 1. Số lượng giá trị thiếu theo từng cột
+na_count <- colSums(is.na(raw_data))
+
+# 2. Tỷ lệ (%) giá trị thiếu theo từng cột
+na_percent <- colSums(is.na(raw_data)) / nrow(raw_data) * 100
+#gộp
+na_summary <- data.frame(Số_lượng_NA = na_count, Tỷ_lệ_Phần_trăm = na_percent)
+print(na_summary)
+```
+
+### Dữ liệu trùng lặp
+
+Kiểm tra số lượng dòng trùng lặp dựa trên tổ hợp 3 biến: `reviewer_url`, `url`, `visit_date`. Lựa chọn này dựa trên giả định rằng một người dùng (`reviewer_url`) chỉ để lại một đánh giá duy nhất cho một khách sạn (`url`) trong một khoảng thời gian lưu trú cụ thể (`visit_date`); nếu cả 3 giá trị này trùng nhau ở nhiều dòng, nhiều khả năng đó là bản ghi trùng lặp.
+
+```{r}
+# Số lượng trùng lặp
+cat(sprintf("Số lượng trùng lặp"))
+raw_data |>
+  select(reviewer_url,url, visit_date) |> #Lý do chọn 3 biến để tìm kiếm trùng lặp vì người dùng (reviewer_url) chỉ được để lại một trải nghiệm duy nhất cho một thực thể khách sạn (url) trong một khoảng thời gian lưu trú cụ thể (visit_date)
+  duplicated() |>
+  sum()
+```
+
+### Kiểm tra các biến phân loại: loại hình chuyến đi, ngôn ngữ, tỉnh
+
+Liệt kê các giá trị duy nhất (`unique`) của ba biến phân loại quan trọng để phát hiện sự không đồng nhất trong cách ghi nhận dữ liệu (ví dụ: cùng một ý nghĩa nhưng viết khác nhau, viết tắt khác nhau, chuỗi rỗng...).
+
+```{r}
+cat(sprintf("\n Trip type \n"))
+unique(raw_data$trip_type)
+cat(sprintf("\n Ngôn ngữ \n"))
+unique(raw_data$language)
+cat(sprintf("\n Tỉnh \n"))
+unique(raw_data$province)
+```
+
+### Phát hiện lỗi định dạng ngày tháng (`visit_date`)
+
+Cột `visit_date` được kỳ vọng có dạng "Tháng Năm" (ví dụ "June 2023"), tức khi tách theo khoảng trắng sẽ cho đúng 2 phần. Đoạn code dưới đây tách chuỗi và lọc ra các dòng có số phần khác 2 — đây chính là các dòng có dữ liệu ngày tháng bị lỗi hoặc chứa ký tự thừa.
+
+```{r}
+cat(sprintf("\n Ngày lỗi \n"))
+danh_sach_tach <- str_split(raw_data$visit_date, " ")
+
+df_ngay_loi <- data.frame(
+  vi_tri_dong = 1:nrow(raw_data),
+  visit_date_loi = raw_data$visit_date
+) |>
+  filter(sapply(danh_sach_tach, length) != 2)
+```
+
+### Trích xuất tên và mã định danh khách sạn từ URL
+
+Vì TripAdvisor đổi định dạng URL theo ngôn ngữ hiển thị của người dùng (ví dụ URL tiếng Anh có dạng `...-Reviews-Anhill_Boutique-Hue...html`, còn URL tiếng Việt có thể là `...-Reviews-Anhill_Boutique_Hue_Thua_Thien_Hue...html`), nên không thể chỉ dựa vào tên khách sạn trích từ URL để xác định duy nhất một khách sạn. Do đó, cần trích thêm `hotel_id` — mã số đứng sau `-d` trong URL, là mã định danh khách sạn cố định của TripAdvisor không phụ thuộc ngôn ngữ — để đối chiếu và phát hiện trùng lặp do khác biệt ngôn ngữ URL.
+
+```{r}
+raw_data <- raw_data |>
+    mutate(
+        hotel_name = str_extract(url, "(?<=Reviews-)[^/-]+") |> str_replace_all("_", " "),
+        hotel_id = str_extract(url, "(?<=-d)\\d+(?=-Reviews)")
+    )
+df_ngay_loi
+cat(sprintf('\n Các tên được gộp lại và đếm \n'))
+length(unique(raw_data$hotel_name))
+
+cat(sprintf('\n Các khóa ID theo url gộp và đếm \n'))
+length(unique(raw_data$hotel_id)) # loại bỏ tất cả các dòng có cùng ID
+#Giải thích bởi vì TripAdvisor đổi URL theo ngôn ngữ người dùng nên nếu ở link tiếng Anh: ...-Reviews-Anhill_Boutique-Hue...html tiếng việt ...-Reviews-Anhill_Boutique_Hue_Thua_Thien_Hue...html nên cần so sánh
+```
+
+### Kiểm tra biến điểm đánh giá (`star`)
+
+Cuối cùng, kiểm tra các giá trị duy nhất của cột `star` để xác nhận thang điểm đánh giá có đúng định dạng mong đợi (0–5) hay không.
+
+```{r}
+unique(raw_data$star)
+```
+
+### Tổng kết các vấn đề phát hiện được
+
+Sau khi khám phá dữ liệu, các vấn đề chính cần xử lý ở bước làm sạch bao gồm:
+
+-   Các kiểu dữ liệu trong cột chưa đúng kiểu dữ liệu mong đợi (ví dụ: số đang ở dạng ký tự, ngày tháng đang ở dạng chuỗi tự do).
+
+-   Số lượng trùng lặp là 95 dòng. Lý do chọn 3 biến `url`, `reviewer_url`, `visit_date` để tìm trùng lặp vì có thể khách đánh giá 2 lần, hoặc chỉnh sửa đánh giá trong cùng 1 tháng. Lý do không chọn thêm các biến khác (như `language`) vì biến này có thể bị sai lệch nếu người dùng sử dụng công cụ dịch của trang web.
+
+-   Ở biến `trip_type`, kết quả lọc bằng `unique` cho thấy có sự trùng lặp về ý nghĩa giữa "Traveled as a family" và "Traveled with family", cùng với giá trị chuỗi rỗng (`''`) không xác định.
+
+-   Ở biến `language`, có nhiều mã quốc gia viết tắt khác nhau; riêng tiếng Trung còn tách thành tiếng Trung giản thể và tiếng Trung phồn thể (ứng với Trung Quốc đại lục và Đài Loan).
+
+-   Biến `visit_date` có 104 hàng chứa dữ liệu bẩn, kèm theo các ký tự/chuỗi dư thừa ngay sau phần năm.
+
+-   Đã tạo thêm biến `hotel_id`, được trích xuất từ URL (ví dụ: `https://www.tripadvisor.com/Hotel_Review-g293926-d22974817-Reviews-Anhill_Boutique-Hue_Thua_Thien_Hue_Province.html`), trong đó `g293926` chỉ định khu vực địa phương và `d22974817` chỉ định khách sạn cụ thể. Biến này được tạo ra vì lo ngại các tên khách sạn có thể trùng hoặc viết khác nhau (ví dụ "Anhill" và "anhill"), trong khi mỗi khách sạn chỉ có duy nhất một mã ID — nhờ đó có thể phát hiện chính xác các trường hợp trùng lặp do URL thay đổi theo ngôn ngữ người dùng.
+
+-   Biến `star` có các giá trị 0, 1, 2, 3, 4, 5 — đây là thang điểm chuẩn, không cần chỉnh sửa.
+
+## Làm sạch và chuẩn hóa dữ liệu (Data Cleaning)
+
+Dựa trên các vấn đề đã phát hiện ở phần khám phá, bước này thực hiện chuẩn hóa từng biến một cách có hệ thống: ngôn ngữ → loại hình chuyến đi → ngày tháng → kiểm tra lại giá trị thiếu sau khi làm sạch.
+
+### Chuẩn hóa cột ngôn ngữ (`language`)
+
+Xây dựng một bảng ánh xạ (`lang_map`) để gộp các mã viết tắt và các biến thể tên ngôn ngữ về một nhãn chuẩn duy nhất (ví dụ "EN" và "English" đều gộp thành "English"). Đồng thời, loại bỏ các dòng trùng lặp dựa trên `reviewer_url` và `visit_date` trước khi chuẩn hóa.
+
+```{r}
+lang_map <- c(
+    "English" = "English", "EN" = "English",
+    "Vietnamese" = "Vietnamese", "VI" = "Vietnamese",
+    "DA" = "Danish", "NO" = "Norwegian", "FI" = "Finnish",
+    "CS" = "Czech", "RO" = "Romanian", "SL" = "Slovenian",
+    "SK" = "Slovak", "TL" = "Tagalog", "HE" = "Hebrew",
+    "EL" = "Greek", "SO" = "Somali", "AF" = "Afrikaans",
+    "CY" = "Welsh",
+    "French" = "French", "Japanese" = "Japanese", "Dutch" = "Dutch",
+    "Russian" = "Russian", "German" = "German", "Italian" = "Italian",
+    "Polish" = "Polish", "Chinese (Sim.)" = "Chinese",
+    "Chinese (Trad.)" = "Chinese", "Korean" = "Korean",
+    "Portuguese" = "Portuguese", "Spanish" = "Spanish",
+    "Thai" = "Thai", "Hungarian" = "Hungarian", "Turkish" = "Turkish",
+    "Swedish" = "Swedish", "Indonesian" = "Indonesian"
+)
+cleaned_language_data <- raw_data |>
+    distinct(reviewer_url, visit_date, .keep_all = TRUE) |>
+    mutate(
+        # This keeps the original value if not found,
+        # but you can change .default to "Other"
+        language = recode(language, !!!lang_map, .default = "Other")
+    )
+```
+
+> **Ghi chú:** chuẩn hóa cột `language` nhằm gộp các từ viết tắt và các biến thể khác nhau của cùng một ngôn ngữ về một nhãn thống nhất, giúp việc thống kê/phân nhóm theo ngôn ngữ chính xác hơn.
+
+### Chuẩn hóa cột loại hình chuyến đi (`trip_type`)
+
+Dùng `case_when()` kết hợp `str_detect()` (không phân biệt hoa/thường nhờ liệt kê cả hai dạng) để gộp các biến thể của `trip_type` về 5 nhóm chuẩn: Couple, Family, Solo, Business, Friends. Các giá trị không khớp với bất kỳ mẫu nào (bao gồm chuỗi rỗng) được gán vào nhóm "Unknown".
+
+```{r}
+cleaned_trip_data <- cleaned_language_data |>
+    mutate(
+        trip_type_normalized = case_when(
+            str_detect(trip_type, "couple|Couple") ~ "Couple",
+            str_detect(trip_type, "family|Family") ~ "Family",
+            str_detect(trip_type, "solo|Solo") ~ "Solo",
+            str_detect(trip_type, "business|Business") ~ "Business",
+            str_detect(trip_type, "friend|Friend") ~ "Friends",
+            TRUE ~ "Unknown" # This handles the empty strings ("")
+        ),
+        trip_type_normalized = as.factor(trip_type_normalized)
+    )
+```
+
+### Chuẩn hóa ngày tháng và tạo các biến phái sinh
+
+Đây là bước xử lý phức tạp nhất, gồm các tiểu bước:
+
+1.  Trích xuất chính xác phần "Tháng + Năm 4 chữ số" từ chuỗi `visit_date` bằng regex, tránh lấy nhầm các ký tự dư thừa dính liền ngay sau năm (chính là lỗi đã phát hiện ở phần khám phá).
+2.  Lấy riêng phần năm để kiểm tra xem có phải năm Phật lịch hay không (Phật lịch = năm dương lịch + 543). Nếu năm lớn hơn 2100 — dấu hiệu rõ ràng của Phật lịch — thì trừ đi 543 để quy về năm dương lịch chuẩn.
+3.  Chuyển chuỗi ngày đã làm sạch thành kiểu `Date` thực sự bằng `my()` (tháng-năm), từ đó tách ra `review_year` và `review_month`.
+4.  Tính độ dài bình luận (`comment_length`) theo số từ, và ép `star` về kiểu số (`numeric`).
+5.  Loại bỏ các cột trung gian/không cần thiết cho phân tích tiếp theo (`clean_date_str`, `be_year`, `url`, `reviewer_url`, `trip_type` gốc, `visit_date_clean`, `visit_date` gốc, `hotel_id`, `comment` gốc).
+
+```{r}
+cleaned_data <- cleaned_trip_data |>
+    mutate(
+        # Trích xuất chuẩn xác Tháng + 4 chữ số năm, không lấy ký tự dính liền sau năm
+        clean_date_str = str_extract(
+            visit_date,
+            "(?i)(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\\s+\\d{4}"
+        ),
+        # Lấy riêng 4 chữ số năm để kiểm tra Phật lịch
+        be_year = as.integer(str_extract(clean_date_str, "\\d{4}")),
+        be_year = coalesce(be_year, 0L)
+    ) |>
+    mutate(
+        #Nếu gặp năm Phật lịch thực sự (> 2100) thì trừ đi 543
+        clean_date_str = case_when(
+            be_year > 2100 ~ str_replace(clean_date_str, as.character(be_year), as.character(be_year - 543L)),
+            TRUE ~ clean_date_str
+        ),
+
+        visit_date_clean = my(clean_date_str),
+        review_year = year(visit_date_clean),
+        review_month = month(visit_date_clean),
+        comment_length = str_count(comment, "\\w+"),
+        star = as.numeric(star)
+    ) |>
+
+    select(-clean_date_str, -be_year,-url,-reviewer_url,-trip_type,-visit_date_clean,-visit_date,-hotel_id,-comment)
+
+peek(cleaned_data,'DataFrame sau khi làm sạch')
+```
+
+### Kiểm tra lại giá trị thiếu sau khi làm sạch
+
+Sau khi hoàn tất các bước chuẩn hóa, cần tính lại số lượng và tỷ lệ giá trị thiếu trên `cleaned_data` để xác nhận chất lượng dữ liệu sau xử lý, đặc biệt là các cột phái sinh từ ngày tháng (có thể sinh `NA` nếu chuỗi gốc không khớp được với regex).
+
+```{r}
+na_count <- colSums(is.na(cleaned_data))
+
+
+na_percent <- colSums(is.na(cleaned_data)) / nrow(cleaned_data) * 100
+
+na_summary <- data.frame(Số_lượng_NA = na_count, Tỷ_lệ_Phần_trăm = na_percent)
+print(na_summary)
+```
+
+## Tổng hợp và phân tích theo khách sạn
+
+Sau khi dữ liệu đã sạch, bước cuối cùng là gộp nhóm theo từng khách sạn (`hotel_name`) để tính các chỉ số tổng hợp, phục vụ cho việc so sánh và xếp hạng giữa các khách sạn.
+
+### Các chỉ số được tính toán
+
+Với mỗi khách sạn, các chỉ số sau được tính:
+
+-   **mean_review**: tổng số lượt đánh giá (sử dụng `n()` sau khi `group_by`).
+-   **mean_rating**: điểm đánh giá trung bình (`star`), bỏ qua giá trị thiếu.
+-   **review_group**: phân nhóm số lượng đánh giá thành "Ít" (\< 50), "Trung bình" (50–200), "Nhiều" (\> 200).
+-   **rating_group**: phân nhóm điểm đánh giá trung bình thành "Thấp" (\< 4), "Trung bình" (4–4.5), "Cao" (\> 4.5).
+-   **rating_reliability**: độ tin cậy của điểm đánh giá, tính bằng điểm trung bình nhân với logarit của (số lượng đánh giá + 1) — ý tưởng là một khách sạn có điểm cao nhưng ít đánh giá thì độ tin cậy thấp hơn khách sạn có điểm cao và nhiều đánh giá.
+-   **review_rank**: thứ hạng khách sạn theo số lượng đánh giá (hạng 1 là khách sạn có nhiều đánh giá nhất).
+-   **popularity_index**: chỉ số phổ biến, tính bằng số lượng đánh giá nhân với điểm đánh giá trung bình.
+
+```{r}
+df_new <- cleaned_data |>
+  group_by(hotel_name) |>
+  summarise(
+    mean_review = n(),
+    mean_rating = mean(star, na.rm = TRUE)
+  ) %>%
+  mutate(
+    review_group = case_when(
+      mean_review < 50 ~ "Ít",
+      mean_review >= 50 & mean_review <= 200 ~ "Trung bình",
+      mean_review > 200 ~ "Nhiều"
+    ),
+    rating_group = case_when(
+      mean_rating < 4 ~ "Thấp",
+      mean_rating >= 4 & mean_rating <= 4.5 ~ "Trung bình",
+      mean_rating > 4.5 ~ "Cao"
+    ),
+    rating_reliability = mean_rating * log(mean_review + 1),
+    review_rank = min_rank(-mean_review),
+    popularity_index = mean_review * mean_rating
+  )
+
+nrow(df_new)
+df_new
+```
+
+## Kết luận
+
+Qua quy trình trên, dữ liệu đánh giá khách sạn Huế từ TripAdvisor đã được:
+
+-   Khám phá đầy đủ về cấu trúc, kiểu dữ liệu, giá trị thiếu, trùng lặp và các lỗi định dạng cụ thể (đặc biệt ở `visit_date` và các biến phân loại `language`, `trip_type`).
+-   Làm sạch và chuẩn hóa một cách có hệ thống: gộp các nhãn ngôn ngữ và loại hình chuyến đi về dạng chuẩn, sửa lỗi định dạng ngày tháng (bao gồm xử lý trường hợp Phật lịch), loại bỏ các cột không cần thiết.
+-   Tổng hợp theo khách sạn để tạo ra bộ chỉ số (`df_new`) phục vụ cho các phân tích/so sánh sâu hơn về mức độ phổ biến và độ tin cậy của điểm đánh giá giữa các khách sạn.
+
+Bộ dữ liệu `cleaned_data` và `df_new` sau quy trình này có thể được dùng làm đầu vào cho các bước phân tích tiếp theo, ví dụ: trực quan hóa bằng `ggplot2`, phân tích xu hướng theo thời gian (`review_year`, `review_month`), hoặc xây dựng mô hình dự đoán điểm đánh giá.
+
+Hai File excel sau khi làm sạch
+
+"C:\Users\Admin\Downloads\data\_sach.xlsx" dữ liệu làm sạch
+
+"C:\Users\Admin\Downloads\data\_sau_khi_gop.xlsx" dữ liệu gộp
+
+## Đọc file
+
+```{r}
+#  Gọi thư viện
+library(dplyr)
+
+data_sach <- readr::read_csv(here::here("data_sach.csv"))
+
+# ?? Kiểm tra dữ liệu đã đọc đúng chưa
+View(data_sach)
+names(data_sach)
+```
+
+```{r}
+# ?? Đọc file data_sau_khi_gop.xlsx
+data_sau_khi_gop <- readr::read_csv(here::here("data_sau_khi_gop.csv"))
+
+View(data_sau_khi_gop)
+names(data_sau_khi_gop)
+```
+
+đọc file Excel ngay trong file R
+
+## Câu1: Có bao nhiêu review theo từng năm?
+
+```{r}
+# Câu 1: Có bao nhiêu review theo từng năm?
+
+review_theo_nam <- data_sach %>%
+  group_by(review_year) %>%
+  summarise(
+    so_luong_review = n()
+  ) %>%
+  arrange(review_year)
+
+review_theo_nam
+```
+
+```{r}
+library(ggplot2)
+
+
+ggplot(review_theo_nam, aes(x = review_year, y = so_luong_review)) +
+  geom_col(fill = "steelblue") +
+  geom_text(
+    aes(label = so_luong_review),
+    vjust = -0.3,
+    size = 3
+  ) +
+  labs(
+    title = "Biểu đồ thể hiện số lượng review theo từng năm",
+    x = "Năm",
+    y = "Số lượng review"
+  ) +
+  theme_minimal()
+```
+
+Nhận xét : Xu hướng biến động khá rõ rệt.
+
+-   Trong những năm đầu, số lượng review rất thấp, điều này có thể được giải thích bởi việc các nền tảng đặt phòng và đánh giá trực tuyến chưa phổ biến, người dùng chưa hình thành thói quen chia sẻ trải nghiệm sau khi lưu trú.
+
+    Giai đoạn 2016–2017, số lượng review tăng mạnh và đạt mức cao nhất. Phản ánh sự phát triển của các nền tảng du lịch trực tuyến, khách du lịch ngày càng tích cực đánh giá. Bên cạnh đó, ngành du lịch Huế trong giai đoạn này cũng có nhiều chuyển biến tích cực, góp phần làm gia tăng lượng khách và số lượng đánh giá.
+
+    Sau giai đoạn đỉnh điểm, số lượng review có xu hướng giảm. Đặc biệt năm 2020 và 2021 giảm đột biến, nguyên nhân đến từ đại dịch COVID-19 và giãn cách xã hội khiến hoạt động du lịch gián đoạn, lượng khách lưu trú sụt giảm đáng kể, kéo theo số lượng review giảm mạnh.
+
+    Từ năm 2022, số lượng review bắt đầu phục hồi khi hoạt động du lịch dần trở lại bình thường. Tuy nhiên, mức tăng vẫn chưa đạt được quy mô của giai đoạn 2016–2017. Đến năm 2025, dữ liệu ghi nhận 5.375 review, phản ánh sự cải thiện đáng kể của thị trường du lịch. Riêng năm 2026 ghi nhận 2.974 review, tuy nhiên thời điểm thu thập dữ liệu năm 2026 vẫn chưa kết thúc nên số lượng review của năm này có khả năng tiếp tục tăng và không nên so sánh trực tiếp với các năm đã hoàn thành.
+
+## Câu 2: Số lượng review thay đổi như thế nào theo từng tháng?
+
+```{r}
+# ?? Đếm số lượng review theo từng tháng
+review_theo_thang <- data_sach %>%
+   filter(review_year != 2026) %>%group_by(review_month) %>%
+  summarise(
+    so_luong_review = n(),
+    .groups = "drop"
+  ) %>%
+  arrange(review_month)
+
+# ?? Xem bảng kết quả
+print(review_theo_thang)
+
+# ?? Vẽ biểu đồ cột số lượng review theo tháng
+ggplot(review_theo_thang, aes(x = review_month, y = so_luong_review)) +
+  geom_col(fill = "steelblue") +
+  geom_text(
+    aes(label = so_luong_review),
+    vjust = -0.3,
+    size = 3
+  ) +
+  scale_x_continuous(
+    breaks = 1:12
+  ) +
+  labs(
+    title = "Số lượng review theo từng tháng",
+    x = "Tháng",
+    y = "Số lượng review"
+  ) +
+  theme_minimal()
+```
+
+biểu diễn bằng đường
+
+```{r}
+ggplot(review_theo_thang, aes(x = review_month, y = so_luong_review)) +
+  geom_line(color = "steelblue", linewidth = 1) +
+  geom_point(color = "steelblue", size = 3) +
+  scale_x_continuous(
+    breaks = 1:12
+  ) +
+  labs(
+    title = "Xu hướng số lượng review theo tháng",
+    x = "Tháng",
+    y = "Số lượng review"
+  ) +
+  theme_minimal()
+```
+
+Biểu đồ tổng hợp số lượng review theo tháng trong nhiều năm (đã loại bỏ năm 2026 vì chưa kết thúc năm, tránh sai lệch), nhìn chung, số liệu có sự biến động theo mùa nhưng không theo xu hướng tuyến tính rõ ràng
+
+Các tháng có số lượng review cao gồm các tháng: 3,8,11,12.
+
+Các tháng có số lượng review thấp: 5,6,9.
+
+=\> Dữ liệu cho thấy tính mùa vụ không hoàn toàn đồng nhất với mùa du lịch cao điểm. Điều này cho thấy sự khác biệt giữa quy mô khách du lịch và mức độ sẵn sàng thực hiện đánh giá trải nghiệm.
+
+Nguyên nhân có thể đến từ đặc điểm hành vi du khách theo mùa.
+
+-   Mùa hè, mặc dù lượng khách cao nhưng phần lớn là khách đi theo tour hoặc có lịch trình dày, dẫn đến việc hạn chế thời gian thực hiện đánh giá.
+
+-   Vào các tháng thời tiết mát mẻ hơn, nhóm khách du lịch tự túc hoặc khách có thời gian lưu trú dài ngày chiếm tỷ trọng lớn hơn, từ đó làm gia tăng số lượng review.
+
+## Câu 3: Quý nào có nhiều review nhất?
+
+```{r}
+#  Tạo cột quý từ review_month
+data_sach <- data_sach %>%
+  mutate(
+    review_quarter = case_when(
+      review_month %in% c(1, 2, 3) ~ "Quý 1",
+      review_month %in% c(4, 5, 6) ~ "Quý 2",
+      review_month %in% c(7, 8, 9) ~ "Quý 3",
+      review_month %in% c(10, 11, 12) ~ "Quý 4",
+      TRUE ~ NA_character_
+    )
+  )
+
+#  Đếm số lượng review theo từng quý
+review_theo_quy <- data_sach %>%filter(review_year != 2026)%>%
+  group_by(review_quarter) %>%
+  summarise(
+    so_luong_review = n(),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(so_luong_review))
+
+#  In bảng kết quả
+print(review_theo_quy)
+
+#  Lấy quý có nhiều review nhất
+quy_nhieu_nhat <- review_theo_quy %>%
+  slice_max(so_luong_review, n = 1)
+
+print(quy_nhieu_nhat)
+```
+
+```{r}
+review_theo_quy <- review_theo_quy %>%
+  mutate(
+    review_quarter = factor(
+      review_quarter, 
+      levels = c("Quý 1", "Quý 2", "Quý 3", "Quý 4")
+    )
+  )
+
+ggplot(review_theo_quy, aes(x = review_quarter, y = so_luong_review)) +
+  geom_col(fill = "steelblue") +
+  geom_text(
+    aes(label = so_luong_review),
+    vjust = -0.3,
+    size = 4
+  ) +
+  labs(
+    title = "Số lượng review theo từng quý",
+    x = "Quý",
+    y = "Số lượng review"
+  ) +
+  theme_minimal()
+```
+
+Sự phân bổ lượng review theo từng quý có sự chênh lệch, phản ánh xu hướng biến động theo từng giai đoạn trong năm:
+
+-   **Quý có lượng review cao nhất:** **Quý 1** với **23.613 lượt review**, Huế thu hút nhiều nhóm khách trải nghiệm, bao gồm khách quốc tế và khách tự túc. Đây là nhóm khách có mức độ tương tác cao với nền tảng đánh giá, do đó tỉ lệ để lại review lớn hơn
+
+-   **Quý có lượng review thấp:** Quý 2 và quý 3, với lượng khách du lịch đáng kể, nhưng cơ cấu khách du lịch có xu hướng nghiêng nhiều hơn về khách theo tour hoặc theo đoàn, vốn có lịch trình cố định và ít hành vi đánh giá sau chuyến đi =\> Giảm tỉ trọng review
+
+## Câu 4:Rating trung bình theo từng năm là bao nhiêu?
+
+```{r}
+#  Tính rating trung bình theo từng năm
+rating_trung_binh_theo_nam <- data_sach %>%
+  group_by(review_year) %>%
+  summarise(
+    rating_trung_binh = mean(star, na.rm = TRUE),
+    so_luong_review = n(),
+    .groups = "drop"
+  ) %>%
+  arrange(review_year)
+
+#  In kết quả
+print(rating_trung_binh_theo_nam)
+```
+
+vẽ biểu đồ
+
+```{r}
+ggplot(rating_trung_binh_theo_nam, aes(x = review_year, y = rating_trung_binh)) +
+  geom_line(color = "steelblue", linewidth = 1) +
+  geom_point(color = "steelblue", size = 3) +
+  scale_x_continuous(
+    breaks = rating_trung_binh_theo_nam$review_year
+  ) +
+  labs(
+    title = "Rating trung bình theo từng năm",
+    x = "Năm",
+    y = "Rating trung bình"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+```
+
+Điểm đánh giá (rating) trung bình của sách có sự biến động cực kỳ mạnh mẽ và được chia thành các giai đoạn rõ rệt từ năm 2001 đến năm 2026:
+
+-   **Giai đoạn biến động mạnh do thiếu dữ liệu (2001 - 2005):**
+
+    -   Năm 2001 ghi nhận rating tuyệt đối là **5.0** nhưng thực chất chỉ có **1 review**.
+
+    -   Ngay sau đó vào năm 2003, rating chạm đáy bằng **0** (với 2 review).
+
+    -   *Đánh giá:* Sự trồi sụt thất thường ở giai đoạn này không phản ánh đúng chất lượng sách mà do **cỡ mẫu quá nhỏ** (số lượng review quá ít), khiến rating trung bình dễ bị nhiễu và lệch nghiêm trọng.
+
+-   **Giai đoạn duy trì ở mức thấp (2006 - 2020):**
+
+    -   Khi lượng review bắt đầu tăng lên (từ vài trăm đến hàng nghìn review mỗi năm), rating trung bình bất ngờ hạ xuống rất thấp, dao động ổn định trong khoảng **dưới 1.0 sao** (cụ thể năm 2009 chỉ đạt 0.275 sao, năm 2020 đạt khoảng 1.0 sao).
+
+    -   *Đánh giá:* Đây là một điểm rất đặc biệt, cho thấy trong suốt hơn một thập kỷ, phần lớn các đánh giá thu thập được đều là các đánh giá tiêu cực hoặc có thể hệ thống thu thập dữ liệu gặp lỗi kỹ thuật trong việc ghi nhận thang điểm ở giai đoạn này.
+
+-   **Giai đoạn bùng nổ và thiết lập mặt bằng mới (2021 - 2026):**
+
+    -   Năm 2021, rating trung bình có một bước nhảy vọt đáng kể, gần **3.0 sao**. Lúc này số lượng review rất ít (295 review) do dịch COVID-19, cũng vì vậy nên khách có xu hướng đánh giá tích cực cao hơn
+
+    -   Trong các năm gần đây từ 2022 đến 2026, điểm số có xu hướng đi ngang và ổn định, duy trì quanh mốc từ **1.9 đến 2.2 sao**.
+
+## Câu 5:Rating trung bình theo từng tháng thay đổi như thế nào?
+
+```{r}
+# ?? Tính rating trung bình theo từng tháng
+rating_trung_binh_theo_thang <- data_sach %>%filter(review_year != 2026) %>%
+  group_by(review_month) %>%
+  summarise(
+    rating_trung_binh = round(mean(star, na.rm = TRUE), 2),
+    so_luong_review = n(),
+    .groups = "drop"
+  ) %>%
+  arrange(review_month)
+
+# ?? In bảng kết quả
+print(rating_trung_binh_theo_thang)
+```
+
+vẽ biểu đồ
+
+```{r}
+ggplot(rating_trung_binh_theo_thang, aes(x = review_month, y = rating_trung_binh)) +
+  geom_line(color = "steelblue", linewidth = 1) +
+  geom_point(color = "steelblue", size = 3) +
+  geom_text(
+    aes(label = rating_trung_binh),
+    vjust = -0.5,
+    size = 3
+  ) +
+  scale_x_continuous(
+    breaks = 1:12
+    
+  ) +
+  labs(
+    title = "Rating trung bình theo từng tháng",
+    x = "Tháng",
+    y = "Rating trung bình"
+  ) +
+  theme_minimal()
+```
+
+Nhìn chung, điểm rating trung bình của sách biến động liên tục qua các tháng trong năm, dao động trong một biên độ khá hẹp từ **0.81 đến 0.98 sao**. Biểu đồ đường cho thấy hai chu kỳ tăng - giảm:
+
+-   **Điểm đỉnh (Rating cao nhất):** Điểm rating trung bình đạt mức cao nhất vào **Tháng 3** với **0.98 sao**.
+
+-   **Điểm đáy (Rating thấp nhất):** Điểm số chạm mức thấp nhất vào **Tháng 7** với chỉ **0.81 sao**. Sau đó, điểm số bắt đầu phục hồi dần vào Tháng 8 (0.88 sao) trước khi tăng trở lại.
+
+## Câu 6: Những tháng nào có lượng review cao nhất và thấp nhất?
+
+```{r}
+review_theo_thang <- data_sach %>%filter(review_year != 2026) %>%
+  group_by(review_month) %>%
+  summarise(
+    so_luong_review = n(),
+    .groups = "drop"
+  ) %>%
+  arrange(review_month)
+
+#  In bảng số lượng review theo tháng
+print(review_theo_thang)
+
+#  Tìm tháng có lượng review cao nhất
+thang_cao_nhat <- review_theo_thang %>%
+  filter(so_luong_review == max(so_luong_review))
+
+#  Tìm tháng có lượng review thấp nhất
+thang_thap_nhat <- review_theo_thang %>%
+  filter(so_luong_review == min(so_luong_review))
+
+#  In kết quả
+print(thang_cao_nhat)
+print(thang_thap_nhat)
+```
+
+```{r}
+review_theo_thang <- review_theo_thang %>%
+  mutate(
+    nhom = case_when(
+      so_luong_review == max(so_luong_review) ~ "Cao nhất",
+      so_luong_review == min(so_luong_review) ~ "Thấp nhất",
+      TRUE ~ "Khác"
+    )
+  )
+
+ggplot(review_theo_thang, aes(x = review_month, y = so_luong_review, fill = nhom)) +
+  geom_col() +
+  geom_text(
+    aes(label = so_luong_review),
+    vjust = -0.3,
+    size = 3
+  ) +
+  scale_x_continuous(breaks = 1:12) +
+  scale_fill_manual(
+    values = c(
+      "Cao nhất" = "darkgreen",
+      "Thấp nhất" = "firebrick",
+      "Khác" = "steelblue"
+    )
+  ) +
+  labs(
+    title = "Tháng có lượng review cao nhất và thấp nhất",
+    x = "Tháng",
+    y = "Số lượng review",
+    fill = "Nhóm"
+  ) +
+  theme_minimal()
+```
+
+Tháng có lượng review cao nhất là tháng 3 với 8,622 review. Tháng có lượng review thấp nhất là tháng 6 với 4,891 review. Điều này cho thấy tháng 3 là thời điểm khách để lại review nhiều nhất
+
+## Câu 7 : Xu hướng review giữa mùa cao điểm và mùa thấp điểm có khác nhau không?
+
+```{r}
+data_sach <- data_sach %>%
+  mutate(
+    mua_du_lich = case_when(
+      review_month %in% c(6, 7, 8, 12) ~ "Mùa cao điểm",
+      review_month %in% c(1, 2, 3, 4, 5, 9, 10, 11) ~ "Mùa thấp điểm",
+      TRUE ~ NA_character_
+    )
+  )
+
+#  Đếm số lượng review theo năm và mùa
+review_theo_mua <- data_sach %>%
+  group_by(review_year, mua_du_lich) %>%
+  summarise(
+    so_luong_review = n(),
+    .groups = "drop"
+  ) %>%
+  arrange(review_year, mua_du_lich)
+
+#  In bảng kết quả
+print(review_theo_mua)
+```
+
+biểu đồ xu hướng:
+
+```{r}
+ggplot(review_theo_mua, aes(x = review_year, y = so_luong_review, color = mua_du_lich)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2) +
+  scale_x_continuous(
+    breaks = sort(unique(review_theo_mua$review_year))
+  ) +
+  labs(
+    title = "Xu hướng số lượng review giữa mùa cao điểm và mùa thấp điểm",
+    x = "Năm",
+    y = "Số lượng review",
+    color = "Mùa du lịch"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+```
+
+so sánh tổng review theo mùa:
+
+```{r}
+tong_review_theo_mua <- data_sach %>%
+  group_by(mua_du_lich) %>%
+  summarise(
+    tong_review = n(),
+    .groups = "drop"
+  )
+
+print(tong_review_theo_mua)
+```
+
+biểu đồ tổng:
+
+```{r}
+ggplot(tong_review_theo_mua, aes(x = mua_du_lich, y = tong_review, fill = mua_du_lich)) +
+  geom_col() +
+  geom_text(
+    aes(label = tong_review),
+    vjust = -0.3,
+    size = 4
+  ) +
+  labs(
+    title = "Tổng số review theo mùa du lịch",
+    x = "Mùa du lịch",
+    y = "Tổng số review"
+  ) +
+  theme_minimal() +
+  theme(
+    legend.position = "none"
+  )
+```
+
+Nếu đường mùa cao điểm cao hơn mùa thấp điểm ở nhiều năm,có thể nhận xét rằng mùa cao điểm có xu hướng nhận nhiều review hơn.
+
+Nếu hai đường gần nhau hoặc thay đổi không ổn định, có thể nhận xét rằng sự khác biệt không quá rõ ràng.
+
+Số lượng review giữa mùa cao điểm và mùa thấp điểm có sự khác biệt. Tuy nhiên, do cách chia mùa phụ thuộc vào giả định, kết quả nên được xem là phân tích tham khảo. Nhìn chung, lượng review vẫn chịu ảnh hưởng lớn bởi xu hướng theo năm và biến động COVID-19.
+
+## Câu 8: Số lượng review trước và sau một mốc thời gian (ví dụ COVID-19) thay đổi như thế nào?
+
+```{r}
+#  Tạo nhóm thời gian theo mốc COVID-19
+data_sach <- data_sach %>%
+  mutate(
+    giai_doan_covid = case_when(
+      review_year < 2020 ~ "Trước COVID-19",
+      review_year %in% c(2020, 2021) ~ "Giai đoạn COVID-19",
+      review_year >= 2022 ~ "Sau COVID-19",
+      TRUE ~ NA_character_
+    )
+  )
+
+#  Đếm số lượng review theo từng giai đoạn
+review_theo_covid <- data_sach %>%
+  group_by(giai_doan_covid) %>%
+  summarise(
+    so_luong_review = n(),
+    .groups = "drop"
+  )
+
+#  Sắp xếp đúng thứ tự giai đoạn
+review_theo_covid <- review_theo_covid %>%
+  mutate(
+    giai_doan_covid = factor(
+      giai_doan_covid,
+      levels = c("Trước COVID-19", "Giai đoạn COVID-19", "Sau COVID-19")
+    )
+  ) %>%
+  arrange(giai_doan_covid)
+
+#  In kết quả
+print(review_theo_covid)
+```
+
+biểu đồ cột:
+
+```{r}
+ggplot(review_theo_covid, aes(x = giai_doan_covid, y = so_luong_review, fill = giai_doan_covid)) +
+  geom_col() +
+  geom_text(
+    aes(label = so_luong_review),
+    vjust = -0.3,
+    size = 4
+  ) +
+  labs(
+    title = "Số lượng review trước, trong và sau COVID-19",
+    x = "Giai đoạn",
+    y = "Số lượng review"
+  ) +
+  theme_minimal() +
+  theme(
+    legend.position = "none"
+  )
+```
+
+xu hướng từng năm quanh COVID-19:
+
+```{r}
+review_theo_nam_covid <- data_sach %>%
+  group_by(review_year, giai_doan_covid) %>%
+  summarise(
+    so_luong_review = n(),
+    .groups = "drop"
+  ) %>%
+  arrange(review_year)
+
+print(review_theo_nam_covid)
+```
+
+Biểu đồ đường theo năm:
+
+```{r}
+ggplot(review_theo_nam_covid, aes(x = review_year, y = so_luong_review, color = giai_doan_covid)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2) +
+  labs(
+    title = "Xu hướng số lượng review theo năm trước, trong và sau COVID-19",
+    x = "Năm",
+    y = "Số lượng review",
+    color = "Giai đoạn"
+  ) +
+  theme_minimal()
+```
+
+Nếu số review giảm mạnh ở năm 2020-2021, có thể thấy COVID-19 làm lượng review giảm rõ rệt.
+
+Nếu sau 2022 số review tăng trở lại, có thể kết luận hoạt động du lịch và lượng review có xu hướng phục hồi sau COVID-19.
+
+Trước COVID-19 có 62,059 review, giai đoạn COVID-19 chỉ còn 1,954 review, sau COVID-19 tăng lại lên 19,155 review. Điều này cho thấy COVID-19 làm số lượng review giảm rất mạnh, sau đó có dấu hiệu phục hồi.
+
+## Câu 9: Rating trước và sau mốc thời gian có thay đổi đáng kể không?
+
+```{r}
+# Tạo nhóm thời gian theo mốc COVID-19
+data_sach <- data_sach %>%
+  mutate(
+    giai_doan_covid = case_when(
+      review_year < 2020 ~ "Trước COVID-19",
+      review_year %in% c(2020, 2021) ~ "Giai đoạn COVID-19",
+      review_year >= 2022 ~ "Sau COVID-19",
+      TRUE ~ NA_character_
+    )
+  )
+
+#  Tính rating trung bình theo từng giai đoạn
+rating_theo_covid <- data_sach %>%
+  group_by(giai_doan_covid) %>%
+  summarise(
+    rating_trung_binh = round(mean(star, na.rm = TRUE), 2),
+    so_luong_review = n(),
+    .groups = "drop"
+  )
+
+#  Sắp xếp thứ tự giai đoạn
+rating_theo_covid <- rating_theo_covid %>%
+  mutate(
+    giai_doan_covid = factor(
+      giai_doan_covid,
+      levels = c("Trước COVID-19", "Giai đoạn COVID-19", "Sau COVID-19")
+    )
+  ) %>%
+  arrange(giai_doan_covid)
+
+# In kết quả
+print(rating_theo_covid)
+```
+
+biểu đồ:
+
+```{r}
+ggplot(rating_theo_covid, aes(x = giai_doan_covid, y = rating_trung_binh, fill = giai_doan_covid)) +
+  geom_col() +
+  geom_text(
+    aes(label = rating_trung_binh),
+    vjust = -0.3,
+    size = 4
+  ) +
+  scale_y_continuous(limits = c(0, 5)) +
+  labs(
+    title = "Rating trung bình trước, trong và sau COVID-19",
+    x = "Giai đoạn",
+    y = "Rating trung bình"
+  ) +
+  theme_minimal() +
+  theme(
+    legend.position = "none"
+  )
+```
+
+Nếu muốn kiểm tra **có thay đổi đáng kể hay không** bằng kiểm định thống kê, dùng `t.test()` so sánh trước và sau COVID-19:
+
+```{r}
+#  Chỉ lấy 2 nhóm: trước COVID và sau COVID
+data_truoc_sau <- data_sach %>%
+  filter(giai_doan_covid %in% c("Trước COVID-19", "Sau COVID-19"))
+
+#  Kiểm định t-test
+kiem_dinh_rating <- t.test(
+  star ~ giai_doan_covid,
+  data = data_truoc_sau
+)
+
+print(kiem_dinh_rating)
+```
+
+Nếu p-value \< 0.05:
+
+Rating trước và sau COVID-19 có sự khác biệt đáng kể về mặt thống kê.
+
+Nếu p-value \>= 0.05:
+
+Chưa có đủ bằng chứng để kết luận rating trước và sau COVID-19 khác biệt đáng kể.
+
+Dựa vào rating trung bình và kết quả kiểm định t-test,
+
+nếu p-value nhỏ hơn 0.05 thì có thể kết luận rating trước và sau COVID-19
+
+thay đổi đáng kể. Ngược lại, nếu p-value lớn hơn hoặc bằng 0.05, sự thay đổi rating chưa đủ rõ ràng về mặt thống kê.
+
+Rating trung bình trước COVID-19 là khoảng 0.61, trong COVID-19 là 1.25 và sau COVID-19 là 2.00. Như vậy rating trung bình có xu hướng tăng sau COVID-19, nhưng cần kiểm định thống kê để kết luận mức thay đổi có đáng kể hay không.
+
+## Câu 10: Khách sạn nào có tốc độ tăng số review nhanh nhất theo từng năm?
+
+```{r}
+#  Đếm số review của từng khách sạn theo từng năm
+review_hotel_nam <- data_sach %>%
+  group_by(hotel_name, review_year) %>%
+  summarise(
+    so_luong_review = n(),
+    .groups = "drop"
+  )
+
+# Tính tốc độ tăng review so với năm trước
+toc_do_tang_review <- review_hotel_nam %>%
+  group_by(hotel_name) %>%
+  arrange(review_year, .by_group = TRUE) %>%
+  mutate(
+    review_nam_truoc = lag(so_luong_review),
+    tang_tuyet_doi = so_luong_review - review_nam_truoc,
+    toc_do_tang_phan_tram = round((so_luong_review - review_nam_truoc) / review_nam_truoc * 100, 2)
+  ) %>%
+  ungroup()
+
+#  Xem kết quả
+print(toc_do_tang_review)
+```
+
+**khách sạn tăng nhanh nhất theo từng năm**:
+
+```{r}
+hotel_tang_nhanh_nhat_theo_nam <- toc_do_tang_review %>%
+  filter(
+    !is.na(toc_do_tang_phan_tram),
+    review_nam_truoc > 0
+  ) %>%
+  group_by(review_year) %>%
+  slice_max(
+    order_by = toc_do_tang_phan_tram,
+    n = 1,
+    with_ties = FALSE
+  ) %>%
+  ungroup() %>%
+  arrange(review_year)
+
+print(hotel_tang_nhanh_nhat_theo_nam)
+```
+
+Vẽ biểu đồ:
+
+```{r}
+ggplot(hotel_tang_nhanh_nhat_theo_nam,
+       aes(x = review_year, y = toc_do_tang_phan_tram, fill = hotel_name)) +
+  geom_col() +
+  geom_text(
+    aes(label = paste0(toc_do_tang_phan_tram, "%")),
+    vjust = -0.3,
+    size = 3
+  ) +
+  labs(
+    title = "Khách sạn có tốc độ tăng số review nhanh nhất theo từng năm",
+    x = "Năm",
+    y = "Tốc độ tăng review (%)",
+    fill = "Khách sạn"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+```
+
+Một số khách sạn có mức tăng review rất mạnh ở một số năm, ví dụ EMM Hotel Hue tăng thêm 369 review vào năm 2018, TTC Imperial Hotel tăng thêm 359 review vào năm 2025. Điều này cho thấy mức độ quan tâm của khách hàng với từng khách sạn thay đổi theo thời gian.
+
+## Câu 11: Top 10 khách sạn có nhiều review nhất mỗi năm là những khách sạn nào?
+
+```{r}
+review_hotel_nam <- data_sach %>%
+  group_by(review_year, hotel_name) %>%
+  summarise(
+    so_luong_review = n(),
+    .groups = "drop"
+  )
+
+#  Lấy Top 10 khách sạn có nhiều review nhất trong mỗi năm
+top10_hotel_moi_nam <- review_hotel_nam %>%
+  group_by(review_year) %>%
+  slice_max(
+    order_by = so_luong_review,
+    n = 10,
+    with_ties = FALSE
+  ) %>%
+  arrange(review_year, desc(so_luong_review)) %>%
+  ungroup()
+
+#  In kết quả
+print(top10_hotel_moi_nam)
+```
+
+Nếu muốn xem riêng một năm, ví dụ `2025`:
+
+```{r}
+top10_hotel_moi_nam %>%
+  filter(review_year == 2025) %>%
+  print()
+```
+
+Nếu muốn xuất ra Excel để dễ xem:
+
+```{r}
+#  Cài nếu chưa có
+ install.packages("writexl")
+
+library(writexl)
+
+write_xlsx(
+  top10_hotel_moi_nam,
+  "C:/Users/Admin/Downloads/top10_hotel_moi_nam.xlsx"
+)
+```
+
+biểu đồ cho một năm cụ thể, ví dụ `2025`:
+
+```{r}
+top10_2025 <- top10_hotel_moi_nam %>%
+  filter(review_year == 2025)
+
+ggplot(top10_2025, aes(x = reorder(hotel_name, so_luong_review), y = so_luong_review)) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  geom_text(
+    aes(label = so_luong_review),
+    hjust = -0.2,
+    size = 3
+  ) +
+  labs(
+    title = "Top 10 khách sạn có nhiều review nhất năm 2025",
+    x = "Khách sạn",
+    y = "Số lượng review"
+  ) +
+  theme_minimal()
+```
+
+Các khách sạn có nhiều review thường là những khách sạn nổi bật và xuất hiện ổn định qua nhiều năm. Xét tổng thể, Pilgrimage Village Boutique Resort Spa, Banyan Tree Lang Co, Hue Serene Palace Hotel và Angsana Lang Co là những khách sạn có lượng review rất cao.
+
+## Câu 12: Rating của các khách sạn có ổn định theo thời gian không?
+
+```{r}
+#  Tính rating trung bình của từng khách sạn theo từng năm
+rating_hotel_nam <- data_sach %>%
+  group_by(hotel_name, review_year) %>%
+  summarise(
+    rating_trung_binh = mean(star, na.rm = TRUE),
+    so_luong_review = n(),
+    .groups = "drop"
+  )
+
+#  Đo mức độ ổn định rating của từng khách sạn theo thời gian
+do_on_dinh_rating <- rating_hotel_nam %>%
+  group_by(hotel_name) %>%
+  summarise(
+    so_nam_co_review = n(),
+    rating_trung_binh_chung = round(mean(rating_trung_binh, na.rm = TRUE), 2),
+    sd_rating = round(sd(rating_trung_binh, na.rm = TRUE), 2),
+    rating_thap_nhat = round(min(rating_trung_binh, na.rm = TRUE), 2),
+    rating_cao_nhat = round(max(rating_trung_binh, na.rm = TRUE), 2),
+    bien_do_rating = round(rating_cao_nhat - rating_thap_nhat, 2),
+    .groups = "drop"
+  ) %>%
+  filter(so_nam_co_review >= 3) %>%   # ?? chỉ xét khách sạn có review ít nhất 3 năm
+  arrange(sd_rating)
+
+#  In bảng đánh giá độ ổn định
+print(do_on_dinh_rating)
+```
+
+Top khách sạn **ổn định nhất**:
+
+```{r}
+top_on_dinh_nhat <- do_on_dinh_rating %>%
+  arrange(sd_rating, bien_do_rating) %>%
+  slice_head(n = 10)
+
+print(top_on_dinh_nhat)
+```
+
+Top khách sạn **biến động nhiều nhất**:
+
+```{r}
+top_bien_dong_nhat <- do_on_dinh_rating %>%
+  arrange(desc(sd_rating), desc(bien_do_rating)) %>%
+  slice_head(n = 10)
+
+print(top_bien_dong_nhat)
+```
+
+```{r}
+hotel_can_ve <- top_on_dinh_nhat$hotel_name
+
+rating_hotel_nam %>%
+  filter(hotel_name %in% hotel_can_ve) %>%
+  ggplot(aes(x = review_year, y = rating_trung_binh, color = hotel_name)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2) +
+  scale_y_continuous(limits = c(0, 5)) +
+  labs(
+    title = "Xu hướng rating của các khách sạn ổn định nhất",
+    x = "Năm",
+    y = "Rating trung bình",
+    color = "Khách sạn"
+  ) +
+  theme_minimal()
+```
+
+Vẽ xu hướng rating cho vài khách sạn biện động nhất:
+
+```{r}
+#  Lấy top 10 khách sạn có rating biến động nhiều nhất
+top_bien_dong_nhat <- do_on_dinh_rating %>%
+  arrange(desc(sd_rating), desc(bien_do_rating)) %>%
+  slice_head(n = 10)
+
+print(top_bien_dong_nhat)
+
+#  Vẽ xu hướng rating của các khách sạn biến động nhiều nhất
+hotel_can_ve <- top_bien_dong_nhat$hotel_name
+
+rating_hotel_nam %>%
+  filter(hotel_name %in% hotel_can_ve) %>%
+  ggplot(aes(x = review_year, y = rating_trung_binh, color = hotel_name)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2) +
+  scale_y_continuous(limits = c(0, 5)) +
+  labs(
+    title = "Xu hướng rating của các khách sạn biến động nhiều nhất",
+    x = "Năm",
+    y = "Rating trung bình",
+    color = "Khách sạn"
+  ) +
+  theme_minimal()
+```
+
+Nếu muốn tránh trường hợp khách sạn có quá ít review làm kết quả bị nhiễu, dùng bản lọc kỹ hơn:
+
+```{r}
+#  Chỉ xét khách sạn có ít nhất 3 năm review
+# và mỗi năm có ít nhất 5 review
+rating_hotel_nam_loc <- rating_hotel_nam %>%
+  filter(so_luong_review >= 5)
+
+do_on_dinh_rating_loc <- rating_hotel_nam_loc %>%
+  group_by(hotel_name) %>%
+  summarise(
+    so_nam_co_review = n(),
+    rating_trung_binh_chung = round(mean(rating_trung_binh, na.rm = TRUE), 2),
+    sd_rating = round(sd(rating_trung_binh, na.rm = TRUE), 2),
+    rating_thap_nhat = round(min(rating_trung_binh, na.rm = TRUE), 2),
+    rating_cao_nhat = round(max(rating_trung_binh, na.rm = TRUE), 2),
+    bien_do_rating = round(rating_cao_nhat - rating_thap_nhat, 2),
+    .groups = "drop"
+  ) %>%
+  filter(so_nam_co_review >= 3)
+
+top_bien_dong_nhat <- do_on_dinh_rating_loc %>%
+  arrange(desc(sd_rating), desc(bien_do_rating)) %>%
+  slice_head(n = 10)
+
+hotel_can_ve <- top_bien_dong_nhat$hotel_name
+
+rating_hotel_nam_loc %>%
+  filter(hotel_name %in% hotel_can_ve) %>%
+  ggplot(aes(x = review_year, y = rating_trung_binh, color = hotel_name)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2) +
+  scale_y_continuous(limits = c(0, 5)) +
+  labs(
+    title = "Rating của các khách sạn biến động nhiều nhất theo thời gian",
+    x = "Năm",
+    y = "Rating trung bình",
+    color = "Khách sạn"
+  ) +
+  theme_minimal()
+```
+
+Các khách sạn có sd_rating thấp và bien_do_rating nhỏ có rating ổn định theo thời gian.
+
+Ngược lại, các khách sạn có sd_rating cao hoặc bien_do_rating lớn cho thấy rating biến động mạnh giữa các năm.
+
+Một số khách sạn có rating khá ổn định qua các năm, nhưng cũng có khách sạn biến động mạnh. Cần lưu ý rằng các khách sạn có nhiều giá trị star = 0 có thể làm biểu đồ rating bị nằm ngang hoặc khó diễn giải.
+
+## Câu 13: Loại khách du lịch (trip_type) nào để lại nhiều review nhất theo từng năm?
+
+```{r}
+#  Đếm số review theo từng năm và từng loại khách du lịch
+review_trip_type_nam <- data_sach %>%
+  group_by(review_year, trip_type_normalized) %>%
+  summarise(
+    so_luong_review = n(),
+    .groups = "drop"
+  ) %>%
+  arrange(review_year, desc(so_luong_review))
+
+#  In bảng tổng số review theo năm và loại khách
+print(review_trip_type_nam)
+
+#  Lấy loại khách du lịch có nhiều review nhất trong mỗi năm
+trip_type_nhieu_nhat_theo_nam <- review_trip_type_nam %>%
+  group_by(review_year) %>%
+  slice_max(
+    order_by = so_luong_review,
+    n = 1,
+    with_ties = FALSE
+  ) %>%
+  ungroup() %>%
+  arrange(review_year)
+
+#  In kết quả chính
+print(trip_type_nhieu_nhat_theo_nam)
+
+```
+
+```{r}
+ggplot(trip_type_nhieu_nhat_theo_nam,
+       aes(x = review_year, y = so_luong_review, fill = trip_type_normalized)) +
+  geom_col() +
+  geom_text(
+    aes(label = so_luong_review),
+    vjust = -0.3,
+    size = 3
+  ) +
+  scale_x_continuous(
+    breaks = trip_type_nhieu_nhat_theo_nam$review_year
+  ) +
+  labs(
+    title = "Loại khách du lịch để lại nhiều review nhất theo từng năm",
+    x = "Năm",
+    y = "Số lượng review",
+    fill = "Loại khách"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+```
+
+Nếu muốn xem xu hướng tất cả loại khách theo năm:
+
+```{r}
+ggplot(review_trip_type_nam,
+       aes(x = review_year, y = so_luong_review, color = trip_type_normalized)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2) +
+  labs(
+    title = "Xu hướng số lượng review theo loại khách du lịch",
+    x = "Năm",
+    y = "Số lượng review",
+    color = "Loại khách"
+  ) +
+  theme_minimal()
+```
+
+Nhóm khách Couple thường là nhóm để lại nhiều review nhất trong hầu hết các năm, đặc biệt từ 2007 trở đi. Điều này cho thấy khách đi theo cặp đôi là nhóm đóng góp review quan trọng trong dữ liệu.
+
+## Câu 14: Ngôn ngữ review có thay đổi theo thời gian không?
+
+```{r}
+review_language_nam <- data_sach %>%
+  group_by(review_year, language) %>%
+  summarise(
+    so_luong_review = n(),
+    .groups = "drop"
+  ) %>%
+  arrange(review_year, desc(so_luong_review))
+
+#  In bảng kết quả
+print(review_language_nam)
+```
+
+**top 5 ngôn ngữ phổ biến nhất** để biểu đồ dễ nhìn:
+
+```{r}
+#  Tìm top 5 ngôn ngữ có nhiều review nhất toàn bộ dữ liệu
+top5_language <- data_sach %>%
+  group_by(language) %>%
+  summarise(
+    tong_review = n(),
+    .groups = "drop"
+  ) %>%
+  arrange(desc(tong_review)) %>%
+  slice_head(n = 5)
+
+print(top5_language)
+
+#  Lọc dữ liệu chỉ gồm top 5 ngôn ngữ
+review_language_top5_nam <- review_language_nam %>%
+  filter(language %in% top5_language$language)
+
+print(review_language_top5_nam)
+```
+
+biểu đồ xu hướng:
+
+```{r}
+ggplot(review_language_top5_nam,
+       aes(x = review_year, y = so_luong_review, color = language)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2) +
+  labs(
+    title = "Xu hướng ngôn ngữ review theo thời gian",
+    x = "Năm",
+    y = "Số lượng review",
+    color = "Ngôn ngữ"
+  ) +
+  theme_minimal()
+```
+
+**tỷ lệ phần trăm từng ngôn ngữ theo năm**:
+
+```{r}
+review_language_ty_le <- review_language_nam %>%
+  group_by(review_year) %>%
+  mutate(
+    tong_review_nam = sum(so_luong_review),
+    ty_le = round(so_luong_review / tong_review_nam * 100, 2)
+  ) %>%
+  ungroup()
+
+print(review_language_ty_le)
+```
+
+biểu đồ tỷ lệ top 5 ngôn ngữ:
+
+```{r}
+review_language_ty_le_top5 <- review_language_ty_le %>%
+  filter(language %in% top5_language$language)
+
+ggplot(review_language_ty_le_top5,
+       aes(x = review_year, y = ty_le, color = language)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2) +
+  labs(
+    title = "Tỷ lệ ngôn ngữ review theo thời gian",
+    x = "Năm",
+    y = "Tỷ lệ (%)",
+    color = "Ngôn ngữ"
+  ) +
+  theme_minimal()
+
+```
+
+Nếu số lượng hoặc tỷ lệ của một ngôn ngữ tăng/giảm qua các năm,có thể kết luận ngôn ngữ review có thay đổi theo thời gian. Nếu các đường xu hướng tương đối ổn định, ngôn ngữ review không thay đổi nhiều.
+
+Tiếng Anh là ngôn ngữ chiếm ưu thế lớn nhất với 60,576 review. Các ngôn ngữ phổ biến tiếp theo là tiếng Pháp, tiếng Việt, tiếng Đức và tiếng Tây Ban Nha. Nhìn chung, tiếng Anh vẫn giữ vai trò chủ đạo qua thời gian.
+
+## Câu 15: Độ dài trung bình của review thay đổi theo từng năm như thế nào?
+
+```{r}
+do_dai_review_theo_nam <- data_sach %>%
+  group_by(review_year) %>%
+  summarise(
+    do_dai_trung_binh = round(mean(comment_length, na.rm = TRUE), 2),
+    so_luong_review = n(),
+    .groups = "drop"
+  ) %>%
+  arrange(review_year)
+
+#  In kết quả
+print(do_dai_review_theo_nam)
+```
+
+biểu đồ xu hướng:
+
+```{r}
+ggplot(do_dai_review_theo_nam, aes(x = review_year, y = do_dai_trung_binh)) +
+  geom_line(color = "steelblue", linewidth = 1) +
+  geom_point(color = "steelblue", size = 3) +
+  geom_text(
+    aes(label = do_dai_trung_binh),
+    vjust = -0.5,
+    size = 3
+  ) +
+  scale_x_continuous(
+    breaks = do_dai_review_theo_nam$review_year
+  ) +
+  labs(
+    title = "Độ dài trung bình của review theo từng năm",
+    x = "Năm",
+    y = "Độ dài trung bình review"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+```
+
+Nếu đường biểu đồ tăng dần, độ dài review trung bình có xu hướng tăng theo thời gian.
+
+Nếu đường biểu đồ giảm dần, review có xu hướng ngắn hơn theo thời gian.
+
+Nếu đường dao động nhẹ, độ dài review tương đối ổn định qua các năm.
+
+Độ dài trung bình review có xu hướng giảm dần theo thời gian. Giai đoạn đầu có review dài hơn, trong khi các năm gần đây như 2025 và 2026 có độ dài trung bình thấp hơn, cho thấy người dùng có xu hướng viết review ngắn hơn.
+
+## Câu 16: Tỷ lệ review 5 sao theo từng năm có thay đổi không?
+
+```{r}
+ty_le_5_sao_theo_nam <- data_sach %>%
+  group_by(review_year) %>%
+  summarise(
+    tong_review = n(),
+    so_review_5_sao = sum(star == 5, na.rm = TRUE),
+    ty_le_5_sao = round(so_review_5_sao / tong_review * 100, 2),
+    .groups = "drop"
+  ) %>%
+  arrange(review_year)
+
+#  In kết quả
+print(ty_le_5_sao_theo_nam)
+```
+
+biểu đồ xu hướng:
+
+```{r}
+ggplot(ty_le_5_sao_theo_nam, aes(x = review_year, y = ty_le_5_sao)) +
+  geom_line(color = "steelblue", linewidth = 1) +
+  geom_point(color = "steelblue", size = 3) +
+  geom_text(
+    aes(label = paste0(ty_le_5_sao, "%")),
+    vjust = -0.5,
+    size = 3
+  ) +
+  scale_x_continuous(
+    breaks = ty_le_5_sao_theo_nam$review_year
+  ) +
+  labs(
+    title = "Tỷ lệ review 5 sao theo từng năm",
+    x = "Năm",
+    y = "Tỷ lệ review 5 sao (%)"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+```
+
+Nếu tỷ lệ review 5 sao tăng qua các năm, có thể cho thấy đánh giá tích cực tăng lên.
+
+Nếu tỷ lệ giảm, có thể cho thấy mức độ hài lòng giảm hoặc review tiêu cực tăng.
+
+Nếu tỷ lệ dao động nhẹ, tỷ lệ review 5 sao tương đối ổn định theo thời gian.
+
+Tỷ lệ review 5 sao tăng rõ rệt sau năm 2020. Năm 2021 có tỷ lệ 5 sao rất cao, khoảng 55.25%, trong khi giai đoạn trước đó thường thấp hơn nhiều. Điều này cho thấy đánh giá tích cực tăng lên trong các năm gần đây.
+
+## Câu 17: Có xu hướng tăng hoặc giảm review tiêu cực (1–2 sao) theo thời gian không?
+
+```{r}
+review_tieu_cuc_theo_nam <- data_sach %>%
+  group_by(review_year) %>%
+  summarise(
+    tong_review = n(),
+    so_review_tieu_cuc = sum(star %in% c(1, 2), na.rm = TRUE),
+    ty_le_tieu_cuc = round(so_review_tieu_cuc / tong_review * 100, 2),
+    .groups = "drop"
+  ) %>%
+  arrange(review_year)
+
+#  In kết quả
+print(review_tieu_cuc_theo_nam)
+```
+
+xu hướng **tỷ lệ review tiêu cực**:
+
+```{r}
+ggplot(review_tieu_cuc_theo_nam, aes(x = review_year, y = ty_le_tieu_cuc)) +
+  geom_line(color = "firebrick", linewidth = 1) +
+  geom_point(color = "firebrick", size = 3) +
+  geom_text(
+    aes(label = paste0(ty_le_tieu_cuc, "%")),
+    vjust = -0.5,
+    size = 3
+  ) +
+  scale_x_continuous(
+    breaks = review_tieu_cuc_theo_nam$review_year
+  ) +
+  labs(
+    title = "Tỷ lệ review tiêu cực (1-2 sao) theo từng năm",
+    x = "Năm",
+    y = "Tỷ lệ review tiêu cực (%)"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+```
+
+xem **số lượng review tiêu cực**:
+
+```{r}
+ggplot(review_tieu_cuc_theo_nam, aes(x = review_year, y = so_review_tieu_cuc)) +
+  geom_col(fill = "firebrick") +
+  geom_text(
+    aes(label = so_review_tieu_cuc),
+    vjust = -0.3,
+    size = 3
+  ) +
+  scale_x_continuous(
+    breaks = review_tieu_cuc_theo_nam$review_year
+  ) +
+  labs(
+    title = "Số lượng review tiêu cực (1-2 sao) theo từng năm",
+    x = "Năm",
+    y = "Số lượng review tiêu cực"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+```
+
+đường xu hướng để nhìn tăng/giảm rõ hơn:
+
+```{r}
+ggplot(review_tieu_cuc_theo_nam, aes(x = review_year, y = ty_le_tieu_cuc)) +
+  geom_line(color = "firebrick", linewidth = 1) +
+  geom_point(color = "firebrick", size = 3) +
+  geom_smooth(method = "lm", se = FALSE, color = "black", linetype = "dashed") +
+  labs(
+    title = "Xu hướng tỷ lệ review tiêu cực theo thời gian",
+    x = "Năm",
+    y = "Tỷ lệ review tiêu cực (%)"
+  ) +
+  theme_minimal()
+```
+
+Nếu đường xu hướng đi lên, tỷ lệ review tiêu cực có xu hướng tăng theo thời gian.
+
+Nếu đường xu hướng đi xuống, tỷ lệ review tiêu cực có xu hướng giảm theo thời gian.
+
+Nếu đường gần như ngang, tỷ lệ review tiêu cực tương đối ổn định.
+
+Tỷ lệ review tiêu cực nhìn chung khá thấp trong hầu hết các năm, thường dưới 1%. Năm 2021 có tỷ lệ tiêu cực cao hơn, khoảng 1.36%, nhưng nhìn chung review tiêu cực không chiếm tỷ trọng lớn
+
+## Câu 18: Có mối quan hệ giữa số lượng review và rating theo từng năm không?
+
+```{r}
+review_rating_theo_nam <- data_sach %>%
+  group_by(review_year) %>%
+  summarise(
+    so_luong_review = n(),
+    rating_trung_binh = round(mean(star, na.rm = TRUE), 2),
+    .groups = "drop"
+  ) %>%
+  arrange(review_year)
+
+#  In bảng kết quả
+print(review_rating_theo_nam)
+```
+
+Kiểm tra hệ số tương quan:
+
+```{r}
+#  Tính hệ số tương quan Pearson
+cor_review_rating <- cor(
+  review_rating_theo_nam$so_luong_review,
+  review_rating_theo_nam$rating_trung_binh,
+  use = "complete.obs",
+  method = "pearson"
+)
+
+print(cor_review_rating)
+```
+
+Kiểm định tương quan:
+
+```{r}
+#  Kiểm định xem mối quan hệ có ý nghĩa thống kê không
+kiem_dinh_tuong_quan <- cor.test(
+  review_rating_theo_nam$so_luong_review,
+  review_rating_theo_nam$rating_trung_binh,
+  method = "pearson"
+)
+
+print(kiem_dinh_tuong_quan)
+```
+
+biểu đồ phân tán:
+
+```{r}
+ggplot(review_rating_theo_nam,
+       aes(x = so_luong_review, y = rating_trung_binh)) +
+  geom_point(color = "steelblue", size = 3) +
+  geom_smooth(method = "lm", se = FALSE, color = "firebrick", linetype = "dashed") +
+  geom_text(
+    aes(label = review_year),
+    vjust = -0.5,
+    size = 3
+  ) +
+  labs(
+    title = "Mối quan hệ giữa số lượng review và rating trung bình theo năm",
+    x = "Số lượng review",
+    y = "Rating trung bình"
+  ) +
+  theme_minimal()
+```
+
+Nếu cor \> 0: số lượng review tăng thì rating trung bình có xu hướng tăng.
+
+Nếu cor \< 0: số lượng review tăng thì rating trung bình có xu hướng giảm.
+
+Nếu cor gần 0: mối quan hệ giữa số lượng review và rating không rõ ràng.
+
+Nếu p-value \< 0.05: mối quan hệ có ý nghĩa thống kê.
+
+Nếu p-value \>= 0.05: chưa đủ bằng chứng để kết luận có mối quan hệ rõ ràng.
+
+Hệ số tương quan giữa số lượng review và rating trung bình theo năm khoảng -0.25, cho thấy mối quan hệ âm nhẹ. Điều này nghĩa là khi số lượng review tăng, rating trung bình không nhất thiết tăng theo, và mối quan hệ này không quá mạnh.
+
+## Câu 19: Những từ khóa xuất hiện nhiều nhất trong review theo từng năm là gì?
+
+```{r}
+library(readxl)
+library(dplyr)
+library(tidyr)
+library(stringr)
+library(ggplot2)
+
+tu_khoa <- data_sach %>%
+  select(review_year, title) %>%
+  filter(!is.na(title)) %>%
+  mutate(
+    title = str_to_lower(title),
+    title = str_replace_all(title, "[[:punct:]]", " "),
+    title = str_replace_all(title, "[0-9]", " ")
+  ) %>%
+  separate_rows(title, sep = "\\s+") %>%
+  rename(tu_khoa = title) %>%
+  filter(
+    tu_khoa != "",
+    nchar(tu_khoa) >= 3
+  )
+
+# ?? Loại bỏ các từ phổ biến, ít ý nghĩa
+stopwords_en <- c(
+  "the", "and", "for", "are", "but", "not", "you", "your",
+  "with", "this", "that", "was", "were", "have", "has", "had",
+  "from", "our", "out", "all", "very", "just", "too", "can",
+  "will", "would", "could", "should", "there", "their", "they",
+  "them", "his", "her", "she", "him", "its", "about", "into",
+  "than", "then", "also", "more", "most", "much", "many",
+  "great", "good", "nice", "best", "hotel", "stay", "place"
+)
+
+tu_khoa <- tu_khoa %>%
+  filter(!tu_khoa %in% stopwords_en)
+
+# ?? Đếm top 10 từ khóa xuất hiện nhiều nhất theo từng năm
+top_tu_khoa_theo_nam <- tu_khoa %>%
+  group_by(review_year, tu_khoa) %>%
+  summarise(
+    so_lan_xuat_hien = n(),
+    .groups = "drop"
+  ) %>%
+  group_by(review_year) %>%
+  slice_max(
+    order_by = so_lan_xuat_hien,
+    n = 10,
+    with_ties = FALSE
+  ) %>%
+  arrange(review_year, desc(so_lan_xuat_hien)) %>%
+  ungroup()
+
+# ?? In kết quả
+print(top_tu_khoa_theo_nam)
+  
+```
+
+biểu đồ cho một năm cụ thể, ví dụ `2025`:
+
+```{r}
+#  Chọn năm muốn vẽ
+nam_chon <- 2025
+
+top_tu_khoa_1_nam <- top_tu_khoa_theo_nam %>%
+  filter(review_year == nam_chon)
+
+ggplot(top_tu_khoa_1_nam,
+       aes(x = reorder(tu_khoa, so_lan_xuat_hien), y = so_lan_xuat_hien)) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  geom_text(
+    aes(label = so_lan_xuat_hien),
+    hjust = -0.2,
+    size = 3
+  ) +
+  labs(
+    title = paste("Top 10 từ khóa xuất hiện nhiều nhất năm", nam_chon),
+    x = "Từ khóa",
+    y = "Số lần xuất hiện"
+  ) +
+  theme_minimal()
+```
+
+Xem riêng năm nào, ví dụ `2024`:
+
+```{r}
+top_tu_khoa_theo_nam %>%
+  filter(review_year == 2024) %>%
+  print()
+```
+
+Do dữ liệu hiện có chỉ có cột title, phân tích từ khóa được thực hiện trên tiêu đề review. Các từ thường xuất hiện nhiều trong các năm gần đây gồm hue, staff, excellent, experience, service, location, beautiful, cho thấy khách thường nhắc đến địa điểm, dịch vụ và trải nghiệm.
+
+## Câu 20:Dựa trên dữ liệu hiện có, có thể dự báo số lượng review trong năm tiếp theo
+
+không?
+
+```{r}
+review_theo_nam <- data_sach %>%
+  group_by(review_year) %>%
+  summarise(
+    so_luong_review = n(),
+    .groups = "drop"
+  ) %>%
+  arrange(review_year)
+
+print(review_theo_nam)
+
+# ?? Xây dựng mô hình hồi quy tuyến tính
+model_review <- lm(so_luong_review ~ review_year, data = review_theo_nam)
+
+# ?? Xem kết quả mô hình
+summary(model_review)
+
+# ?? Dự báo năm tiếp theo
+nam_tiep_theo <- max(review_theo_nam$review_year) + 1
+
+du_bao <- data.frame(
+  review_year = nam_tiep_theo
+)
+
+du_bao$so_luong_review_du_bao <- predict(model_review, newdata = du_bao)
+
+# ?? Làm tròn kết quả dự báo
+du_bao$so_luong_review_du_bao <- round(du_bao$so_luong_review_du_bao)
+
+print(du_bao)
+```
+
+biểu đồ dữ liệu thật và dự báo:
+
+```{r}
+#  Gộp dữ liệu thật và dữ liệu dự báo
+du_lieu_ve <- review_theo_nam %>%
+  mutate(loai_du_lieu = "Thực tế") %>%
+  rename(so_luong = so_luong_review) %>%
+  bind_rows(
+    du_bao %>%
+      transmute(
+        review_year,
+        so_luong = so_luong_review_du_bao,
+        loai_du_lieu = "Dự báo"
+      )
+  )
+
+#  Vẽ biểu đồ
+ggplot(du_lieu_ve, aes(x = review_year, y = so_luong, color = loai_du_lieu)) +
+  geom_line(data = du_lieu_ve %>% filter(loai_du_lieu == "Thực tế"), linewidth = 1) +
+  geom_point(size = 3) +
+  geom_text(
+    aes(label = so_luong),
+    vjust = -0.5,
+    size = 3
+  ) +
+  labs(
+    title = "Dự báo số lượng review trong năm tiếp theo",
+    x = "Năm",
+    y = "Số lượng review",
+    color = "Loại dữ liệu"
+  ) +
+  theme_minimal()
+```
+
+Dựa trên xu hướng số lượng review theo năm, mô hình hồi quy tuyến tính có thể dự báo số lượng review cho năm tiếp theo.
+
+Tuy nhiên, kết quả chỉ mang tính tham khảo vì số lượng review có thể bị ảnh hưởng bởi các yếu tố bất thường như COVID-19, mùa du lịch, thay đổi nền tảng đặt phòng hoặc biến động thị trường du lịch.
+
+Có thể dự báo bằng mô hình tuyến tính đơn giản dựa trên số review theo năm. Theo mô hình tham khảo, số lượng review năm 2027 được dự báo khoảng 6,262 review. Tuy nhiên, kết quả chỉ mang tính tham khảo vì số review còn bị ảnh hưởng bởi du lịch, mùa vụ, COVID-19 và các yếu tố thị trường khác.
+
+### **Kết Luận**
+
+Dựa trên dữ liệu review khách sạn, có thể thấy số lượng review thay đổi rõ rệt theo thời gian. Giai đoạn trước năm 2020, lượng review tăng mạnh và đạt mức cao vào các năm 2016-2017. Tuy nhiên, đến giai đoạn COVID-19, số lượng review giảm mạnh, đặc biệt trong năm 2020-2021. Sau đó, từ năm 2022 trở đi, lượng review có xu hướng phục hồi.
+
+Về thời gian trong năm, số lượng review có sự khác biệt theo tháng và theo quý. Tháng 3 là tháng có nhiều review nhất, còn tháng 6 có ít review nhất. Quý 1 là quý ghi nhận lượng review cao nhất, cho thấy hoạt động đánh giá của khách hàng có tính mùa vụ nhất định.
+
+Về chất lượng đánh giá, rating trung bình và tỷ lệ review 5 sao có xu hướng tăng trong các năm gần đây. Trong khi đó, tỷ lệ review tiêu cực 1-2 sao nhìn chung khá thấp, cho thấy phần lớn đánh giá của khách hàng nghiêng về hướng tích cực. Tuy nhiên, cần lưu ý rằng dữ liệu có nhiều giá trị rating bằng 0, nên khi phân tích rating cần kiểm tra xem đây là giá trị thật hay dữ liệu thiếu.
+
+Xét theo đặc điểm khách hàng, nhóm khách đi theo cặp đôi là nhóm để lại nhiều review nhất trong nhiều năm. Về ngôn ngữ, tiếng Anh chiếm ưu thế lớn nhất trong dữ liệu review, tiếp theo là tiếng Pháp, tiếng Việt và một số ngôn ngữ khác. Điều này cho thấy nguồn khách quốc tế đóng vai trò quan trọng trong hệ thống review khách sạn.
+
+Về nội dung review, các từ khóa xuất hiện nhiều thường liên quan đến địa điểm, nhân viên, dịch vụ, trải nghiệm và chất lượng lưu trú. Điều này cho thấy khách hàng thường quan tâm đến trải nghiệm tổng thể, thái độ phục vụ và vị trí khách sạn khi viết đánh giá.
+
+Tóm lại, dữ liệu cho thấy hoạt động review khách sạn chịu ảnh hưởng bởi thời gian, mùa vụ, loại khách du lịch và các biến động lớn như COVID-19. Sau giai đoạn sụt giảm mạnh, số lượng review có dấu hiệu phục hồi, rating tích cực hơn và review tiêu cực vẫn ở mức thấp. Đây là cơ sở hữu ích để các khách sạn theo dõi xu hướng khách hàng, cải thiện chất lượng dịch vụ và xây dựng chiến lược thu hút khách trong các năm tiếp theo.
+
+Các biến mới thường gặp:
+
+```         
+review_theo_nam 
+review_theo_thang 
+review_theo_quy 
+rating_trung_binh_theo_nam 
+rating_trung_binh_theo_thang 
+review_theo_covid 
+rating_theo_covid 
+review_hotel_nam 
+muc_tang_review 
+top10_hotel_moi_nam 
+rating_hotel_nam 
+do_on_dinh_rating 
+review_trip_type_nam 
+review_language_nam 
+do_dai_review_theo_nam 
+ty_le_5_sao_theo_nam 
+review_tieu_cuc_theo_nam 
+review_rating_theo_nam 
+top_tu_khoa_theo_nam
+```
+
+Ngoài ra, có vài **cột mới** được tạo bằng `mutate()`, ví dụ:
+
+```         
+review_quarter 
+mua_du_lich 
+giai_doan_covid 
+review_nam_truoc 
+muc_tang_so_luong 
+toc_do_tang_phan_tram 
+rating_trung_binh 
+ty_le_5_sao 
+ty_le_tieu_cuc
+```
